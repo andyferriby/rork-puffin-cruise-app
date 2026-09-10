@@ -14,7 +14,10 @@ struct ContentView: View {
         }
         .environment(schedule)
         .environment(settings)
-        .task { await schedule.load() }
+        .task {
+            await schedule.load()
+            await settings.loadFlags()
+        }
         .tint(Theme.sea)
     }
 }
@@ -32,11 +35,15 @@ struct MainTabView: View {
             ScheduleView()
                 .tabItem { Label("Sailings", systemImage: "calendar") }
 
-            BookView()
-                .tabItem { Label("Book", systemImage: "ticket.fill") }
+            if settings.isBookingEnabled {
+                BookView()
+                    .tabItem { Label("Book", systemImage: "ticket.fill") }
+            }
 
-            MembershipView()
-                .tabItem { Label("Member", systemImage: "crown.fill") }
+            if settings.isMembershipEnabled {
+                MembershipView()
+                    .tabItem { Label("Member", systemImage: "crown.fill") }
+            }
 
             MoreView()
                 .tabItem { Label("More", systemImage: "square.grid.2x2.fill") }

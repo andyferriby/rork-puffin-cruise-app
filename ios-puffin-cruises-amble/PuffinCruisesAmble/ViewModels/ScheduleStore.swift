@@ -36,6 +36,16 @@ final class AppSettings {
     }
 
     var showAdmin = false
+    var featureFlags: FeatureFlags = .default
+
+    var isBookingEnabled: Bool { featureFlags.bookingEnabled }
+    var isMembershipEnabled: Bool { featureFlags.membershipEnabled }
+
+    /// Pulls the crew's launch switches so the UI can show or hide Book and
+    /// Member without an app update.
+    func loadFlags() async {
+        featureFlags = await SupabaseService.fetchFeatureFlags()
+    }
 
     init() {
         hasSeenOnboarding = UserDefaults.standard.bool(forKey: onboardingKey)

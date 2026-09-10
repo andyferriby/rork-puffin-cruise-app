@@ -196,6 +196,18 @@ enum SupabaseService {
         try await saveAppConfig(key: "schedule", value: config)
     }
 
+    static func fetchFeatureFlags() async -> FeatureFlags {
+        do {
+            return try await appConfig(FeatureFlags.self, key: "feature_flags") ?? .default
+        } catch {
+            return .default
+        }
+    }
+
+    static func saveFeatureFlags(_ flags: FeatureFlags) async throws {
+        try await saveAppConfig(key: "feature_flags", value: flags)
+    }
+
     static func fetchPreprintedBoarding() async -> PreprintedBoarding {
         do {
             return try await appConfig(PreprintedBoarding.self, key: "preprinted_boarding")

@@ -26,7 +26,9 @@ struct HomeView: View {
 
                     VStack(spacing: 12) {
                         ForEach(schedule.cruises) { cruise in
-                            NavigationLink(value: cruise.id) {
+                            // Before booking launches, cruise cards open the
+                            // sailing times instead of the booking flow.
+                            NavigationLink(value: settings.isBookingEnabled ? cruise.id : "schedule") {
                                 cruiseCard(cruise)
                             }
                             .buttonStyle(.plain)
@@ -219,18 +221,20 @@ struct HomeView: View {
 
     private var ctaRow: some View {
         HStack(spacing: 10) {
-            NavigationLink(value: "book") {
-                HStack(spacing: 8) {
-                    Image(systemName: "ferry.fill")
-                    Text("Book a Cruise").font(.system(size: 15, weight: .bold))
+            if settings.isBookingEnabled {
+                NavigationLink(value: "book") {
+                    HStack(spacing: 8) {
+                        Image(systemName: "ferry.fill")
+                        Text("Book a Cruise").font(.system(size: 15, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(Theme.sea)
+                    .clipShape(.rect(cornerRadius: 14))
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-                .background(Theme.sea)
-                .clipShape(.rect(cornerRadius: 14))
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             Button {
                 let phone = schedule.config.contactPhone.replacingOccurrences(of: " ", with: "")
@@ -248,6 +252,7 @@ struct HomeView: View {
                 .background(.white)
                 .clipShape(.rect(cornerRadius: 14))
                 .overlay { RoundedRectangle(cornerRadius: 14).stroke(Theme.sea, lineWidth: 1.5) }
+                .frame(maxWidth: settings.isBookingEnabled ? nil : .infinity)
             }
         }
         .padding(.horizontal, 16)

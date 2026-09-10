@@ -32,6 +32,9 @@ struct AdminView: View {
     @State private var placeCount = 0
     @State private var boat: BoatLocation?
     @State private var isTogglingHide = false
+    @State private var flags = FeatureFlags.default
+    @State private var isSavingBooking = false
+    @State private var isSavingMembership = false
 
     private let storedPinKey = "puffin_admin_pin"
     private let paperTicketValue = "PUFFIN_SHOP_TICKET_BOARDING"
@@ -155,6 +158,7 @@ struct AdminView: View {
                 paperQRSection
                 onBoardSection
                 trackerSection
+                launchSection
                 pushSection
                 placesAdminSection
                 scheduleSummary
@@ -587,6 +591,97 @@ struct AdminView: View {
         }
     }
 
+    private var launchSection: some View {
+        section("Launch Controls") {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Show or hide features for customers — changes reach every device straight away, no app update needed.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textMuted)
+                    .lineSpacing(3)
+
+                launchToggle(
+                    icon: "ticket.fill",
+                    tint: Theme.sea,
+                    title: "Book a Cruise",
+                    subtitle: "The Book tab and ticket buying",
+                    isOn: flags.bookingEnabled,
+                    isSaving: isSavingBooking
+                ) { value in await setFlag(\.bookingEnabled, value) }
+
+                launchToggle(
+                    icon: "crown.fill",
+                    tint: Theme.sandDeep,
+                    title: "Membership",
+                    subtitle: "The Member tab and annual membership",
+                    isOn: flags.membershipEnabled,
+                    isSaving: isSavingMembership
+                ) { value in await setFlag(\.membershipEnabled, value) }
+            }
+            .padding(16)
+            .puffinCard(fill: .white)
+        }
+    }
+
+    private func launchToggle(
+        icon: String,
+        tint: Color,
+        title: String,
+        subtitle: String,
+        isOn: Bool,
+        isSaving: Bool,
+        onChange: @escaping (Bool) async -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(isOn ? .white : tint)
+                .frame(width: 34, height: 34)
+                .background(isOn ? Theme.sea : Theme.bg)
+                .clipShape(.rect(cornerRadius: 11))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14, weight: .heavy))
+                    .foregroundStyle(Theme.text)
+                Text(isOn ? "Visible to customers" : "Hidden from customers")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isOn ? Theme.sea : Theme.textMuted)
+            }
+            Spacer(minLength: 0)
+            if isSaving {
+                ProgressView().tint(Theme.sea)
+            } else {
+                Toggle("", isOn: Binding(
+                    get: { isOn },
+                    set: { newValue in Task { await onChange(newValue) } }
+                ))
+                .labelsHidden()
+                .tint(Theme.deep)
+            }
+        }
+        .padding(12)
+        .background(Theme.bg)
+        .clipShape(.rect(cornerRadius: 14))
+    }
+
+    private func setFlag(_ keyPath: WritableKeyPath<FeatureFlags, Bool>, _ value: Bool) async {
+        var next = flags
+        next[keyPath: keyPath] = value
+        isSavingBooking = keyPath == \.bookingEnabled
+        isSavingMembership = keyPath == \.membershipEnabled
+        defer {
+            isSavingBooking = false
+            isSavingMembership = false
+        }
+        do {
+            try await SupabaseService.saveFeatureFlags(next)
+            flags = next
+            settings.featureFlags = next
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch {
+            alertMessage = "Could not save. Please try again."
+        }
+    }
+
     private var trackerLastUpdate: String {
         guard let updatedAt = boat?.updatedAt,
               let date = ISO8601DateFormatter().date(from: updatedAt) else {
@@ -691,6 +786,7 @@ struct AdminView: View {
         preprinted = await SupabaseService.fetchPreprintedBoarding()
         placeCount = await SupabaseService.fetchPlacesToEat().count
         boat = await SupabaseService.fetchBoatLocation()
+        flags = await SupabaseService.fetchFeatureFlags()
     }
 
     private func toggleHide(_ hidden: Bool) async {

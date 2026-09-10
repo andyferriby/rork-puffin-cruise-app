@@ -6,6 +6,7 @@ struct ScheduleView: View {
     var showsOwnNavigation = true
 
     @Environment(ScheduleStore.self) private var schedule
+    @Environment(AppSettings.self) private var settings
     @State private var selectedDate: String?
 
     private var activeDay: DaySchedule? {
@@ -30,7 +31,7 @@ struct ScheduleView: View {
                         Text("Sailings")
                             .font(.system(size: 34, weight: .heavy))
                             .foregroundStyle(Theme.text)
-                        Text("Tide-dependent. Tap a time to book.")
+                        Text(settings.isBookingEnabled ? "Tide-dependent. Tap a time to book." : "Tide-dependent sailing times.")
                             .font(.system(size: 14))
                             .foregroundStyle(Theme.textMuted)
                     }
@@ -142,10 +143,15 @@ struct ScheduleView: View {
                     .padding(32)
                 } else {
                     ForEach(Array(day.times.enumerated()), id: \.offset) { _, slot in
-                        NavigationLink { BookView() } label: {
+                        // Times are read-only until booking is switched on.
+                        if settings.isBookingEnabled {
+                            NavigationLink { BookView() } label: {
+                                timeRow(slot)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
                             timeRow(slot)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }

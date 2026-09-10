@@ -127,12 +127,27 @@ struct BoatPage: View {
     }
 
     private func mapCard(_ coordinate: CLLocationCoordinate2D) -> some View {
-        Map(position: $camera) {
-            Marker("Puffin Cruises", coordinate: coordinate)
-                .tint(WatchTheme.gold)
+        NavigationLink {
+            FullBoatMapPage(model: model)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                Map(position: $camera) {
+                    Marker("Puffin Cruises", coordinate: coordinate)
+                        .tint(WatchTheme.gold)
+                }
+                .frame(height: 140)
+                .clipShape(.rect(cornerRadius: 12))
+
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Tap for full map")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(WatchTheme.mint)
+            }
         }
-        .frame(height: 120)
-        .clipShape(.rect(cornerRadius: 12))
+        .buttonStyle(.plain)
     }
 
     private func statsCard(_ location: WatchBoatLocation) -> some View {
@@ -193,5 +208,76 @@ struct BoatPage: View {
         let points = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
         let index = Int((degrees + 22.5) / 45) % 8
         return points[index]
+    }
+}
+
+/// Full-screen live map pushed from the tracker page. Shares the same
+/// `BoatModel`, so the marker keeps moving as fresh pings arrive.
+struct FullBoatMapPage: View {
+    let model: BoatModel
+    @State private var camera: MapCameraPosition = .automatic
+
+    private let pierCoordinate = CLLocationCoordinate2D(latitude: 55.3338, longitude: -1.5803)
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Map(position: $camera) {
+                Marker("Boarding Pier", coordinate: pierCoordinate)
+                    .tint(WatchTheme.mint)
+                if let coordinate = model.coordinate {
+                    Marker("Puffin Cruises", coordinate: coordinate)
+                        .tint(WatchTheme.gold)
+                }
+            }
+
+            statsOverlay
+        }
+        .navigationTitle("Live Map")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model.location) {
+            if let coordinate = model.coordinate {
+                camera = .region(MKCoordinateRegion(
+                    center: coordinate,
+                    span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
+                ))
+            }
+        }
+    }
+
+    private var statsOverlay: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(model.location?.isTracking == true ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(model.location?.isTracking == true ? "At sea — live" : "Tracker off")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 0)
+                if let updated = model.location.flatMap({ WatchBoatService.parseUpdated($0.updatedAt) }) {
+                    Text(updated, style: .relative)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+
+            HStack(spacing: 12) {
+                if let knots = model.speedKnots {
+                    Label(String(format: "%.1f knots", knots), systemImage: "speedometer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                if let distance = model.distanceFromPierKm {
+                    Label(distance < 0.2 ? "At the pier" : String(format: "%.1f km from pier", distance), systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.black.opacity(0.65))
+        .clipShape(.rect(cornerRadius: 14))
+        .padding(8)
     }
 }
