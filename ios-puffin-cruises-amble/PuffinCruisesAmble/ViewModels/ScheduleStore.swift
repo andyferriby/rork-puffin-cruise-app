@@ -16,15 +16,18 @@ final class ScheduleStore {
 
     var cruises: [Cruise] { config.cruises }
 
-    /// Till sailings grouped by UK calendar day, earliest first.
+    /// Till sailings grouped by UK calendar day, expanded to full Monday–
+    /// Sunday weeks (like the website timetable): every day of a week that has
+    /// at least one sailing is listed, with an empty list on days off.
     var days: [DaySchedule] { Self.days(from: tillSailings, cruises: config.cruises) }
 
-    /// The first day with sailings (today when the till has sailings today).
-    var today: DaySchedule? { days.first }
+    /// The first day that actually has sailings (today when the till has
+    /// sailings today), so empty days at the start of a week are skipped.
+    var today: DaySchedule? { days.first(where: { !$0.times.isEmpty }) }
 
     /// True when `today` really is today's date in the UK.
     var firstDayIsToday: Bool {
-        guard let first = days.first else { return false }
+        guard let first = today else { return false }
         return first.date == Self.dayFormatter.string(from: Date())
     }
 
@@ -97,7 +100,25 @@ final class ScheduleStore {
                 )
             )
         }
-        return order.map { DaySchedule(date: $0, weather: nil, times: byDay[$0] ?? []) }
+        // Expand to full Monday–Sunday weeks: every week that contains at
+        // least one sailing shows all seven days, so quiet days read as
+        // "No Sailings" instead of disappearing, like the website timetable.
+        var calendar = Calendar(identifier: .iso8601) // weeks start Monday
+        calendar.timeZone = ukZone
+        var weekStarts: [Date] = []
+        for day in order {
+            guard let date = dayFormatter.date(from: day),
+                  let interval = calendar.dateInterval(of: .weekOfYear, for: date),
+                  !weekStarts.contains(interval.start) else { continue }
+            weekStarts.append(interval.start)
+        }
+        return weekStarts.flatMap { weekStart in
+            (0..<7).compactMap { offset -> DaySchedule? in
+                guard let date = calendar.date(byAdding: .day, value: offset, to: weekStart) else { return nil }
+                let key = dayFormatter.string(from: date)
+                return DaySchedule(date: key, weather: nil, times: byDay[key] ?? [])
+            }
+        }
     }
 
     /// Matches a till cruise name to a crew cruise (for emoji, duration and

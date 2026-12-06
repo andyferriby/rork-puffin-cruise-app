@@ -10,7 +10,9 @@ struct ScheduleView: View {
     @State private var selectedDate: String?
 
     private var activeDay: DaySchedule? {
-        schedule.days.first { $0.date == selectedDate } ?? schedule.days.first
+        schedule.days.first { $0.date == selectedDate }
+            ?? schedule.today
+            ?? schedule.days.first
     }
 
     var body: some View {
@@ -153,8 +155,8 @@ struct ScheduleView: View {
                         Image(systemName: "water.waves")
                             .font(.system(size: 26))
                             .foregroundStyle(Theme.textMuted)
-                        Text("No sailings this day")
-                            .font(.system(size: 14))
+                        Text("No Sailings")
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Theme.textMuted)
                     }
                     .padding(32)
