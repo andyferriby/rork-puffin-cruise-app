@@ -1,14 +1,21 @@
 import SafariServices
 import SwiftUI
 
-struct BookView: View {
-    @Environment(ScheduleStore.self) private var schedule
+private extension Date {
+    var startOfDay: Date { Calendar.current.startOfDay(for: self) }
+}
 
-    @State private var cruiseId: String?
-    @State private var date: String?
-    @State private var time: String?
+/// Book tab: live sailings straight from the till (QuayPOS), paid by Stripe.
+/// Adults £20, children £15, under-3s free — the till's own pricing.
+struct BookView: View {
+    @State private var sailings: [TillSailing] = []
+    @State private var isLoadingSailings = true
+    @State private var loadError: String?
+    @State private var selectedDay: Date?
+    @State private var sailingId: String?
     @State private var adults = 2
     @State private var children = 0
+    @State private var underThrees = 0
     @State private var name = ""
     @State private var email = ""
     @State private var phone = ""
@@ -16,25 +23,45 @@ struct BookView: View {
     @State private var checkoutURL: URL?
     @State private var errorMessage: String?
 
-    private var cruise: Cruise? { schedule.cruise(id: cruiseId ?? "") }
-
-    private var availableTimes: [SailingTime] {
-        guard let date, let day = schedule.days.first(where: { $0.date == date }) else { return [] }
-        guard let cruiseId else { return day.times }
-        return day.times.filter { $0.cruiseId == cruiseId }
+    private var dayOptions: [Date] {
+        Array(Set(sailings.compactMap { $0.departureDate?.startOfDay })).sorted()
     }
+
+    private var daySailings: [TillSailing] {
+        guard let selectedDay else { return [] }
+        return sailings
+            .filter { $0.departureDate?.startOfDay == selectedDay }
+            .sorted { ($0.departureDate ?? .distantFuture) < ($1.departureDate ?? .distantFuture) }
+    }
+
+    private var selectedSailing: TillSailing? { sailings.first { $0.id == sailingId } }
 
     private var total: Double {
-        guard let cruise else { return 0 }
-        return Double(adults) * cruise.adultPrice + Double(children) * cruise.childPrice
+        Double(adults) * 20 + Double(children) * 15
     }
 
+    private var passengerCount: Int { adults + children + underThrees }
+
     private var canSubmit: Bool {
-        cruise != nil && date != nil && time != nil
-            && adults + children > 0
+        sailingId != nil
+            && (1...50).contains(passengerCount)
             && name.trimmingCharacters(in: .whitespaces).count > 1
             && email.contains("@") && email.contains(".")
     }
+
+    private static let apiDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_GB_POSIX")
+        return f
+    }()
+
+    private static let apiTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        f.locale = Locale(identifier: "en_GB_POSIX")
+        return f
+    }()
 
     var body: some View {
         NavigationStack {
@@ -44,52 +71,59 @@ struct BookView: View {
                         Text("Book a Cruise")
                             .font(.system(size: 34, weight: .heavy))
                             .foregroundStyle(Theme.text)
-                        Text("Secure payment by Stripe")
+                        Text("Live availability · Secure payment by Stripe")
                             .font(.system(size: 14))
                             .foregroundStyle(Theme.textMuted)
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 8)
 
-                    stepHeader(1, "Choose a cruise")
-                    VStack(spacing: 10) {
-                        ForEach(schedule.cruises) { item in
-                            cruiseChoice(item)
+                    stepHeader(1, "Choose a day")
+                    if isLoadingSailings {
+                        HStack {
+                            Spacer()
+                            ProgressView().padding(.vertical, 28)
+                            Spacer()
                         }
-                    }
-                    .padding(.horizontal, 16)
-
-                    stepHeader(2, "Pick a date")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(schedule.days) { day in
-                                dayChip(day)
+                    } else if let loadError {
+                        VStack(spacing: 10) {
+                            Text(loadError)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.textMuted)
+                                .multilineTextAlignment(.center)
+                            Button("Try again") { Task { await loadSailings() } }
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Theme.sea)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(dayOptions, id: \.self) { day in
+                                    dayChip(day)
+                                }
                             }
                         }
+                        .contentMargins(.horizontal, 16, for: .scrollContent)
                     }
-                    .contentMargins(.horizontal, 16, for: .scrollContent)
 
-                    stepHeader(3, "Choose a sailing time")
+                    stepHeader(2, "Choose a sailing time")
                     timesSection
 
-                    stepHeader(4, "Passengers")
+                    stepHeader(3, "Passengers")
                     VStack(spacing: 0) {
-                        paxRow(
-                            label: "Adults",
-                            sub: cruise.map { "£\($0.adultPrice.priceText) each" } ?? "",
-                            value: $adults
-                        )
+                        paxRow(label: "Adults", sub: "£20.00 each", value: $adults)
                         Divider().background(Theme.border).padding(.horizontal, 14)
-                        paxRow(
-                            label: "Children",
-                            sub: cruise.map { "£\($0.childPrice.priceText) each (under 16)" } ?? "",
-                            value: $children
-                        )
+                        paxRow(label: "Children", sub: "£15.00 each (under 16)", value: $children)
+                        Divider().background(Theme.border).padding(.horizontal, 14)
+                        paxRow(label: "Under-3s", sub: "Free (on a lap)", value: $underThrees)
                     }
                     .puffinCard(radius: 16, fill: .white)
                     .padding(.horizontal, 16)
 
-                    stepHeader(5, "Your details")
+                    stepHeader(4, "Your details")
                     VStack(spacing: 10) {
                         field(icon: "person", placeholder: "Full name", text: $name)
                             .textInputAutocapitalization(.words)
@@ -108,6 +142,8 @@ struct BookView: View {
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom) { footer }
             .toolbar(.hidden, for: .navigationBar)
+            .refreshable { await loadSailings() }
+            .task { if sailings.isEmpty { await loadSailings() } }
             .sheet(item: $checkoutURL) { url in
                 SafariView(url: url)
             }
@@ -119,6 +155,26 @@ struct BookView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+        }
+    }
+
+    // MARK: - Loading
+
+    private func loadSailings() async {
+        loadError = nil
+        do {
+            sailings = try await BookingAPI.fetchTillSailings()
+            isLoadingSailings = false
+            if selectedDay == nil {
+                selectedDay = dayOptions.first
+            }
+            // Drop the selection if the chosen sailing was taken meanwhile.
+            if sailingId != nil && selectedSailing == nil {
+                sailingId = nil
+            }
+        } catch {
+            isLoadingSailings = false
+            loadError = "Couldn't reach the booking system. Check your connection and try again."
         }
     }
 
@@ -141,56 +197,20 @@ struct BookView: View {
         .padding(.bottom, 10)
     }
 
-    private func cruiseChoice(_ item: Cruise) -> some View {
-        let selected = item.id == cruiseId
+    private func dayChip(_ day: Date) -> some View {
+        let isActive = day == selectedDay
         return Button {
-            cruiseId = item.id
-            time = nil
-        } label: {
-            HStack(spacing: 14) {
-                Text(item.emoji).font(.system(size: 28))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name)
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(Theme.text)
-                    Text("\(item.duration) · £\(item.adultPrice.priceText) adult / £\(item.childPrice.priceText) child")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textMuted)
-                }
-                Spacer()
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(Theme.sea)
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? Theme.foam : .white)
-            .clipShape(.rect(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(selected ? Theme.sea : Theme.border, lineWidth: 1.5)
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func dayChip(_ day: DaySchedule) -> some View {
-        let isActive = day.date == date
-        let parsed = day.parsedDate
-        return Button {
-            date = day.date
-            time = nil
+            selectedDay = day
+            sailingId = nil
         } label: {
             VStack(spacing: 2) {
-                Text(parsed.formatted(.dateTime.weekday(.abbreviated)).uppercased())
+                Text(day.formatted(.dateTime.weekday(.abbreviated)).uppercased())
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(isActive ? .white : Theme.textMuted)
-                Text(parsed.formatted(.dateTime.day()))
+                Text(day.formatted(.dateTime.day()))
                     .font(.system(size: 22, weight: .heavy))
                     .foregroundStyle(isActive ? .white : Theme.text)
-                Text(parsed.formatted(.dateTime.month(.abbreviated)))
+                Text(day.formatted(.dateTime.month(.abbreviated)))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isActive ? .white : Theme.textMuted)
             }
@@ -207,43 +227,65 @@ struct BookView: View {
 
     @ViewBuilder
     private var timesSection: some View {
-        if date == nil {
-            Text("Pick a date to see times.")
+        if isLoadingSailings || loadError != nil {
+            EmptyView()
+        } else if selectedDay == nil {
+            Text("Pick a day to see sailings.")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.textMuted)
                 .padding(.horizontal, 20)
-        } else if availableTimes.isEmpty {
-            Text("No sailings match that combination.")
+        } else if daySailings.isEmpty {
+            Text("No sailings left on that day — try another.")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.textMuted)
                 .padding(.horizontal, 20)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
-                ForEach(Array(availableTimes.enumerated()), id: \.offset) { _, slot in
-                    let selected = time == slot.time && cruiseId == slot.cruiseId
-                    Button {
-                        time = slot.time
-                        cruiseId = slot.cruiseId
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "clock").font(.system(size: 12))
-                            Text(slot.time).font(.system(size: 14, weight: .bold))
-                        }
-                        .foregroundStyle(selected ? .white : Theme.sea)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(selected ? Theme.sea : .white)
-                        .clipShape(.rect(cornerRadius: 12))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(selected ? Theme.sea : Theme.border, lineWidth: 1.5)
-                        }
-                    }
-                    .buttonStyle(.plain)
+            VStack(spacing: 8) {
+                ForEach(daySailings) { sailing in
+                    sailingRow(sailing)
                 }
             }
             .padding(.horizontal, 16)
         }
+    }
+
+    private func sailingRow(_ sailing: TillSailing) -> some View {
+        let selected = sailing.id == sailingId
+        let time = sailing.departureDate.map {
+            $0.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+        } ?? ""
+        return Button {
+            sailingId = sailing.id
+        } label: {
+            HStack(spacing: 12) {
+                Text(time)
+                    .font(.system(size: 16, weight: .heavy))
+                    .foregroundStyle(selected ? .white : Theme.sea)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sailing.cruiseName)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(selected ? .white : Theme.text)
+                    Text("\(sailing.remaining) space\(sailing.remaining == 1 ? "" : "s") left")
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? .white.opacity(0.8) : Theme.textMuted)
+                }
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Theme.sea : .white)
+            .clipShape(.rect(cornerRadius: 14))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(selected ? Theme.sea : Theme.border, lineWidth: 1.5)
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private func paxRow(label: String, sub: String, value: Binding<Int>) -> some View {
@@ -267,7 +309,9 @@ struct BookView: View {
                 .font(.system(size: 16, weight: .heavy))
                 .foregroundStyle(Theme.text)
                 .frame(minWidth: 24)
-            Button { value.wrappedValue += 1 } label: {
+            Button {
+                if passengerCount < 50 { value.wrappedValue += 1 }
+            } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Theme.sea)
@@ -330,25 +374,29 @@ struct BookView: View {
     }
 
     private func submit() async {
-        guard canSubmit, let cruise, let date, let time else { return }
+        guard canSubmit, let sailing = selectedSailing, let departure = sailing.departureDate else { return }
         isSubmitting = true
         defer { isSubmitting = false }
 
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
 
+        let dayStamp = Self.apiDayFormatter.string(from: departure)
+        let timeStamp = Self.apiTimeFormatter.string(from: departure)
         do {
             let response = try await BookingAPI.createCheckout(
                 CheckoutRequest(
-                    cruiseId: cruise.id,
-                    cruiseName: cruise.name,
-                    date: date,
-                    time: time,
+                    cruiseId: sailing.id,
+                    cruiseName: sailing.cruiseName,
+                    date: dayStamp,
+                    time: timeStamp,
                     adults: adults,
                     children: children,
                     customerName: name.trimmingCharacters(in: .whitespaces),
                     customerEmail: email.trimmingCharacters(in: .whitespaces),
-                    customerPhone: phone.trimmingCharacters(in: .whitespaces)
+                    customerPhone: phone.trimmingCharacters(in: .whitespaces),
+                    sailingId: sailing.id,
+                    underThrees: underThrees
                 )
             )
             if let url = URL(string: response.url) {
@@ -357,7 +405,13 @@ struct BookView: View {
                 errorMessage = "The payment page could not be opened."
             }
         } catch {
-            errorMessage = error.localizedDescription
+            let description = error.localizedDescription
+            if description.contains("sailing_unavailable") {
+                errorMessage = "That sailing just filled up or the hold expired. Please pick another time."
+                await loadSailings()
+            } else {
+                errorMessage = description
+            }
         }
     }
 }

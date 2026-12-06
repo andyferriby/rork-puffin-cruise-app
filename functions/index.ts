@@ -24,6 +24,12 @@ type Env = {
   RESEND_FROM_EMAIL?: string;
   APNS_KEY_P8?: string;
   APNS_KEY_ID?: string;
+  // QuayPOS till bridge (edge function + shared secret + business id). When all
+  // three are set, app bookings with a sailingId go through the till's own
+  // Supabase so the till sees app bookings alongside website ones.
+  QUAYPOS_BRIDGE_URL?: string;
+  QUAYPOS_BRIDGE_SECRET?: string;
+  QUAYPOS_BUSINESS_ID?: string;
 };
 
 const APPLE_PASS_TYPE_ID = "pass.com.puffincruises.boarding";
@@ -137,6 +143,35 @@ async function supa(env: Env, path: string, init: RequestInit & { body?: string 
       ...(init.headers ?? {}),
     },
   });
+}
+
+// ── QuayPOS till bridge ────────────────────────────────────────
+// The till's Supabase edge function (quaypos-cruise-bridge) authenticates with a
+// shared secret which only this worker holds — the app never sees it.
+
+const TILL_ADULT_PRICE_PENCE = 2000; // £20 adult
+const TILL_CHILD_PRICE_PENCE = 1500; // £15 child
+
+function quayposConfigured(env: Env): boolean {
+  return Boolean(env.QUAYPOS_BRIDGE_URL && env.QUAYPOS_BRIDGE_SECRET && env.QUAYPOS_BUSINESS_ID);
+}
+
+async function quaypos(env: Env, action: string, payload: Record<string, unknown> = {}): Promise<unknown> {
+  if (!quayposConfigured(env)) throw new Error("quaypos_not_configured");
+  const res = await fetch(env.QUAYPOS_BRIDGE_URL!, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-quaypos-secret": env.QUAYPOS_BRIDGE_SECRET!,
+    },
+    body: JSON.stringify({ action, business_id: env.QUAYPOS_BUSINESS_ID, ...payload }),
+  });
+  const data = (await res.json().catch(() => null)) as unknown;
+  if (!res.ok) {
+    console.error("[quaypos] bridge error", action, res.status, data);
+    throw new Error(`quaypos_${action}_failed`);
+  }
+  return data;
 }
 
 // ── Wallet Pass Generation ──────────────────────────────────────
@@ -467,29 +502,44 @@ type CheckoutBody = {
   customerName: string;
   customerEmail: string;
   customerPhone: string;
+  // Present for till-backed bookings (Book tab): the till sailing to reserve.
+  sailingId?: string;
+  underThrees?: number;
 };
 
 async function handleCheckout(request: Request, env: Env): Promise<Response> {
   const body = (await request.json()) as CheckoutBody;
 
-  // Look up prices from app_config to keep them server-authoritative.
-  const configRes = await supa(env, `/app_config?key=eq.schedule&select=value`, { method: "GET" });
-  if (!configRes.ok) return json({ error: "config_unavailable" }, { status: 500 });
-  const configRows = (await configRes.json()) as { value: { cruises: { id: string; name: string; adultPrice: number; childPrice: number }[] } }[];
-  const cruise = configRows[0]?.value.cruises.find((c) => c.id === body.cruiseId);
-  if (!cruise) return json({ error: "unknown_cruise" }, { status: 400 });
-
   const adults = Math.max(0, Math.floor(body.adults));
   const children = Math.max(0, Math.floor(body.children));
-  if (adults + children === 0) return json({ error: "no_passengers" }, { status: 400 });
+  const underThrees = Math.max(0, Math.floor(body.underThrees ?? 0));
+  if (adults + children + underThrees === 0) return json({ error: "no_passengers" }, { status: 400 });
+  if (adults + children + underThrees > 50) return json({ error: "too_many_passengers" }, { status: 400 });
 
-  const amountPence = adults * cruise.adultPrice * 100 + children * cruise.childPrice * 100;
+  const isTillBooking = Boolean(body.sailingId);
+  let cruiseName: string;
+  let amountPence: number;
+  if (isTillBooking) {
+    // Till sailings carry the till's own fixed pricing and capacity.
+    if (!quayposConfigured(env)) return json({ error: "till_not_configured" }, { status: 503 });
+    cruiseName = body.cruiseName?.trim() || "Puffin Cruise";
+    amountPence = adults * TILL_ADULT_PRICE_PENCE + children * TILL_CHILD_PRICE_PENCE;
+  } else {
+    // Look up prices from app_config to keep them server-authoritative (legacy path).
+    const configRes = await supa(env, `/app_config?key=eq.schedule&select=value`, { method: "GET" });
+    if (!configRes.ok) return json({ error: "config_unavailable" }, { status: 500 });
+    const configRows = (await configRes.json()) as { value: { cruises: { id: string; name: string; adultPrice: number; childPrice: number }[] } }[];
+    const cruise = configRows[0]?.value.cruises.find((c) => c.id === body.cruiseId);
+    if (!cruise) return json({ error: "unknown_cruise" }, { status: 400 });
+    cruiseName = cruise.name;
+    amountPence = adults * cruise.adultPrice * 100 + children * cruise.childPrice * 100;
+  }
 
   const bookingInsert = await supa(env, `/bookings`, {
     method: "POST",
     body: JSON.stringify({
-      cruise_id: body.cruiseId,
-      cruise_name: cruise.name,
+      cruise_id: body.cruiseId || (body.sailingId ?? "till"),
+      cruise_name: cruiseName,
       cruise_date: body.date,
       cruise_time: body.time,
       adults,
@@ -509,6 +559,29 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
   }
   const booking = ((await bookingInsert.json()) as { id: string }[])[0];
 
+  if (isTillBooking) {
+    // Reserve seats in the till (20-minute hold). On failure, cancel the local
+    // row and ask the app to let the user pick another sailing.
+    try {
+      await quaypos(env, "reserve_app_booking", {
+        sailing_id: body.sailingId,
+        adults,
+        children,
+        under_threes: underThrees,
+        customer_name: body.customerName,
+        customer_email: body.customerEmail,
+        idempotency_key: booking.id,
+      });
+    } catch (err) {
+      console.error("[till] reserve failed for booking", booking.id, err);
+      await supa(env, `/bookings?id=eq.${booking.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "cancelled" }),
+      });
+      return json({ error: "sailing_unavailable" }, { status: 409 });
+    }
+  }
+
   const origin = new URL(request.url).origin;
   const params: Record<string, string | number> = {
     mode: "payment",
@@ -519,9 +592,18 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
     "line_items[0][quantity]": 1,
     "line_items[0][price_data][currency]": "gbp",
     "line_items[0][price_data][unit_amount]": amountPence,
-    "line_items[0][price_data][product_data][name]": `${cruise.name} — ${body.date} ${body.time}`,
-    "line_items[0][price_data][product_data][description]": `${adults} adult${adults === 1 ? "" : "s"}, ${children} child${children === 1 ? "" : "ren"}`,
+    "line_items[0][price_data][product_data][name]": `${cruiseName} — ${body.date} ${body.time}`,
+    "line_items[0][price_data][product_data][description]": [
+      `${adults} adult${adults === 1 ? "" : "s"}`,
+      children > 0 ? `${children} child${children === 1 ? "" : "ren"}` : null,
+      underThrees > 0 ? `${underThrees} under-3${underThrees === 1 ? "" : "s"} (free)` : null,
+    ].filter(Boolean).join(", "),
   };
+  if (isTillBooking) {
+    // Both metadata values point at the same shared booking id; the till-side
+    // booking is keyed on it as the idempotency key.
+    params["metadata[quaypos_booking_id]"] = booking.id;
+  }
 
   const session = (await stripeFetch(env, "/checkout/sessions", params)) as { id: string; url: string };
 
@@ -555,6 +637,20 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
         }),
       });
       console.log("booking marked paid", bookingId);
+
+      // Confirm the till-side booking too (idempotent). If this fails here the
+      // success page retries the same confirm via /booking/success.
+      if (quayposConfigured(env)) {
+        try {
+          await quaypos(env, "confirm_app_booking", {
+            booking_id: bookingId,
+            payment_reference: session.payment_intent ?? "",
+          });
+          console.log("[till] booking confirmed", bookingId);
+        } catch (err) {
+          console.error("[till] confirm failed, success page will retry", bookingId, err);
+        }
+      }
 
       // Send confirmation email
       const bookingRes = await supa(env, `/bookings?id=eq.${encodeURIComponent(bookingId)}&select=id,customer_email,customer_name,cruise_name,cruise_date,cruise_time,adults,children`, { method: "GET" });
@@ -682,6 +778,19 @@ async function handleMembershipRedeem(request: Request, env: Env): Promise<Respo
   };
   await saveMembership(env, next);
   return json(next);
+}
+
+// ── QuayPOS till sailing list ────────────────────────────────
+
+async function handleTillSailings(_request: Request, env: Env): Promise<Response> {
+  if (!quayposConfigured(env)) return json({ error: "till_not_configured" }, { status: 503 });
+  try {
+    const result = await quaypos(env, "list_sailings", { limit: 200 });
+    return json(result);
+  } catch (err) {
+    console.error("[till] list sailings failed", err);
+    return json({ error: "till_unavailable" }, { status: 502 });
+  }
 }
 
 // ── WooCommerce Proxy ────────────────────────────────────────
@@ -861,6 +970,15 @@ export default {
       return handleWebhook(request, env);
     }
 
+    if (url.pathname === "/till/sailings" && request.method === "POST") {
+      try {
+        return await handleTillSailings(request, env);
+      } catch (err) {
+        console.error("till sailings error", err);
+        return json({ error: "till_error" }, { status: 500 });
+      }
+    }
+
     if (url.pathname === "/wallet/pass" && request.method === "GET") {
       try {
         return await handleWalletPass(request, env);
@@ -950,6 +1068,18 @@ async function confirmPaidBookingFromCheckoutSession(env: Env, bookingId: string
       stripe_payment_intent: session.payment_intent ?? null,
     }),
   });
+
+  // Retry the till-side confirm in case the webhook missed it.
+  if (quayposConfigured(env)) {
+    try {
+      await quaypos(env, "confirm_app_booking", {
+        booking_id: bookingId,
+        payment_reference: session.payment_intent ?? "",
+      });
+    } catch (err) {
+      console.error("[till] success-page confirm failed", bookingId, err);
+    }
+  }
 }
 
 function shell(title: string, inner: string): string {

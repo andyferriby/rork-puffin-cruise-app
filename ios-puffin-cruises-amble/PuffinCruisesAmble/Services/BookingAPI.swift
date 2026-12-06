@@ -10,6 +10,34 @@ nonisolated struct CheckoutRequest: Encodable {
     let customerName: String
     let customerEmail: String
     let customerPhone: String
+    // Till-backed bookings: the QuayPOS sailing being reserved.
+    let sailingId: String
+    let underThrees: Int
+}
+
+/// An open sailing from the till (QuayPOS), with live remaining capacity.
+nonisolated struct TillSailing: Decodable, Identifiable, Hashable {
+    let id: String
+    let cruiseName: String
+    let departureAt: String
+    let capacity: Int
+    let notes: String?
+    let remaining: Int
+
+    var departureDate: Date? {
+        guard let parsed = TillSailing.iso8601.date(from: departureAt) else { return nil }
+        return parsed
+    }
+
+    static let iso8601: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+}
+
+nonisolated struct TillSailingsResponse: Decodable {
+    let sailings: [TillSailing]?
 }
 
 nonisolated struct CheckoutResponse: Decodable {
@@ -92,6 +120,23 @@ enum BookingAPI {
             throw BookingAPIError.failed(body)
         }
         return try JSONDecoder().decode(CheckoutResponse.self, from: data)
+    }
+
+    /// Live open sailings from the till, via the backend's bridge proxy.
+    static func fetchTillSailings() async throws -> [TillSailing] {
+        guard !base.isEmpty, let url = URL(string: "\(base)/till/sailings") else {
+            throw BookingAPIError.notConfigured
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw BookingAPIError.failed(String(data: data, encoding: .utf8) ?? "Could not load sailings")
+        }
+        return try JSONDecoder().decode(TillSailingsResponse.self, from: data).sailings ?? []
     }
 
     static func redeemMembership(memberId: String) async throws -> MembershipPass {
