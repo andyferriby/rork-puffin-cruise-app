@@ -251,9 +251,7 @@ struct BookView: View {
 
     private func sailingRow(_ sailing: TillSailing) -> some View {
         let selected = sailing.id == sailingId
-        let time = sailing.departureDate.map {
-            $0.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute())
-        } ?? ""
+        let time = sailing.departureDate.map(Self.apiTimeFormatter.string(from:)) ?? ""
         return Button {
             sailingId = sailing.id
         } label: {
