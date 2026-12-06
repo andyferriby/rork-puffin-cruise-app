@@ -42,11 +42,13 @@ nonisolated struct PushTokenUpsert: Encodable {
 /// every network call suspends off the main thread inside URLSession.
 enum SupabaseService {
     private static var baseURL: String {
-        Config.EXPO_PUBLIC_SUPABASE_URL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let injected = Config.EXPO_PUBLIC_SUPABASE_URL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return injected.isEmpty ? AppConstants.supabaseURL : injected
     }
 
     private static var anonKey: String {
-        Config.EXPO_PUBLIC_SUPABASE_ANON_KEY.trimmingCharacters(in: .whitespacesAndNewlines)
+        let injected = Config.EXPO_PUBLIC_SUPABASE_ANON_KEY.trimmingCharacters(in: .whitespacesAndNewlines)
+        return injected.isEmpty ? AppConstants.supabasePublishableKey : injected
     }
 
     static var isConfigured: Bool { !baseURL.isEmpty && !anonKey.isEmpty }

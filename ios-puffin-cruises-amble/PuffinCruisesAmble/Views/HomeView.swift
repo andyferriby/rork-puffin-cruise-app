@@ -143,7 +143,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("TODAY'S SAILINGS")
+                            Text(schedule.firstDayIsToday ? "TODAY'S SAILINGS" : "NEXT SAILINGS")
                                 .font(.system(size: 11, weight: .bold))
                                 .tracking(1.2)
                                 .foregroundStyle(Theme.sea)
@@ -187,6 +187,25 @@ struct HomeView: View {
                 .shadow(color: Theme.deep.opacity(0.12), radius: 16, x: 0, y: 8)
             }
             .buttonStyle(.plain)
+        } else if schedule.hasLoaded {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("SAILINGS")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.2)
+                    .foregroundStyle(Theme.sea)
+                Text(schedule.sailingsError == nil ? "No sailings scheduled yet" : "Sailing times unavailable")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                Text("Times depend on tides and weather. Call \(schedule.config.contactPhone) to check today's trips.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textMuted)
+                    .lineSpacing(3)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.card)
+            .clipShape(.rect(cornerRadius: 20))
+            .shadow(color: Theme.deep.opacity(0.12), radius: 16, x: 0, y: 8)
         }
     }
 

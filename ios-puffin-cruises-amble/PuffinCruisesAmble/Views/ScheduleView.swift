@@ -56,6 +56,23 @@ struct ScheduleView: View {
 
                     if let day = activeDay {
                         dayCard(day).padding(.horizontal, 16).padding(.top, 12)
+                    } else if schedule.hasLoaded {
+                        VStack(spacing: 8) {
+                            Image(systemName: "water.waves")
+                                .font(.system(size: 26))
+                                .foregroundStyle(Theme.textMuted)
+                            Text(schedule.sailingsError == nil ? "No sailings scheduled yet" : "Sailing times unavailable right now")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+                            Text("Pull down to refresh, or call \(schedule.config.contactPhone).")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.textMuted)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(32)
+                        .puffinCard()
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
                     }
 
                     if let notice = schedule.config.notice, !notice.isEmpty {

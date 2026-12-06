@@ -678,7 +678,8 @@ struct AdminView: View {
             settings.featureFlags = next
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
-            alertMessage = "Could not save. Please try again."
+            alertMessage = "Could not save. Please try again.\n\n\(error.localizedDescription)"
+            print("[admin] feature flag save failed: \(error)")
         }
     }
 
@@ -722,8 +723,11 @@ struct AdminView: View {
     }
 
     private var scheduleSummary: some View {
-        section("Today's Sailings") {
+        section(schedule.firstDayIsToday || schedule.today == nil ? "Today's Sailings" : "Next Sailings") {
             VStack(alignment: .leading, spacing: 10) {
+                Text("Sailing times come from the till. Add or change them in QuayPOS.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textMuted)
                 if let today = schedule.today {
                     Text(DateFormat.longDay(today.parsedDate))
                         .font(.system(size: 15, weight: .black))
