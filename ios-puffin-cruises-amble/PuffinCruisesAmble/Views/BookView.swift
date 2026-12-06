@@ -407,6 +407,8 @@ struct BookView: View {
             if description.contains("sailing_unavailable") {
                 errorMessage = "That sailing just filled up or the hold expired. Please pick another time."
                 await loadSailings()
+            } else if description.contains("booking_temporarily_unavailable") {
+                errorMessage = "Booking is temporarily unavailable. Please try again shortly."
             } else {
                 errorMessage = description
             }

@@ -169,7 +169,10 @@ async function quaypos(env: Env, action: string, payload: Record<string, unknown
   const data = (await res.json().catch(() => null)) as unknown;
   if (!res.ok) {
     console.error("[quaypos] bridge error", action, res.status, data);
-    throw new Error(`quaypos_${action}_failed`);
+    // Keep the bridge's own message (e.g. "Not enough spaces remain") so the
+    // caller can tell a genuine availability error from an outage.
+    const detail = (data as { error?: string } | null)?.error;
+    throw new Error(detail ? `${action}: ${detail}` : `${action}: bridge_error_${res.status}`);
   }
   return data;
 }
@@ -573,12 +576,21 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
         idempotency_key: booking.id,
       });
     } catch (err) {
-      console.error("[till] reserve failed for booking", booking.id, err);
+      // err.message is "<action>: <bridge message>" from quaypos(); log it whole
+      // so bridge-side problems are diagnosable from the Worker logs.
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error("[till] reserve failed for booking", booking.id, detail);
       await supa(env, `/bookings?id=eq.${booking.id}`, {
         method: "PATCH",
         body: JSON.stringify({ status: "cancelled" }),
       });
-      return json({ error: "sailing_unavailable" }, { status: 409 });
+      // Only the till's own availability refusals ask the customer to pick
+      // another sailing; anything else (unknown action, bad config, outage)
+      // is our problem, not the customer's.
+      if (detail === "reserve_app_booking: Not enough spaces remain" || detail === "reserve_app_booking: Sailing unavailable") {
+        return json({ error: "sailing_unavailable" }, { status: 409 });
+      }
+      return json({ error: "booking_temporarily_unavailable" }, { status: 503 });
     }
   }
 
