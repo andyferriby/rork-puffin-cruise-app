@@ -105,8 +105,12 @@ nonisolated struct PushMessage: Encodable {
 /// MainActor-isolated (project default) so it can read `Config`.
 enum BookingAPI {
     private static var base: String {
+        #if DEBUG
+        return AppConstants.testFunctionsURL
+        #else
         let injected = Config.EXPO_PUBLIC_RORK_FUNCTIONS_URL.trimmingCharacters(in: .whitespacesAndNewlines)
         return injected.isEmpty ? AppConstants.functionsURL : injected
+        #endif
     }
 
     static func walletPassURL(bookingId: String) -> URL? {

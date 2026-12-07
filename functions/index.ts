@@ -10,6 +10,12 @@ const STRIPE_TIMESTAMP_TOLERANCE_SEC = 300;
 type Env = {
   STRIPE_SECRET_KEY: string;
   STRIPE_WEBHOOK_SECRET: string;
+  // Stripe TEST mode keys, used only by the backend's test copy (*.rork.live).
+  // The live -backend addresses never read them.
+  STRIPE_TEST_SECRET_KEY?: string;
+  STRIPE_TEST_WEBHOOK_SECRET?: string;
+  // Set per request by stripeEnvFor(); not a stored variable.
+  STRIPE_MODE?: "live" | "test";
   EXPO_PUBLIC_SUPABASE_URL: string;
   EXPO_PUBLIC_SUPABASE_ANON_KEY: string;
   APPLE_PASS_TYPE_ID?: string;
@@ -532,6 +538,8 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
     // Till sailings carry the till's own fixed pricing and capacity.
     if (!quayposConfigured(env)) return json({ error: "till_not_configured" }, { status: 503 });
     cruiseName = body.cruiseName?.trim() || "Puffin Cruise";
+    // Test-mode bookings are labelled so crew can spot them in the app and the till.
+    if (env.STRIPE_MODE === "test") cruiseName = `[TEST] ${cruiseName}`;
     amountPence = adults * TILL_ADULT_PRICE_PENCE + children * TILL_CHILD_PRICE_PENCE;
   } else {
     // Look up prices from app_config to keep them server-authoritative (legacy path).
@@ -582,7 +590,7 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
         adults,
         children,
         under_threes: underThrees,
-        customer_name: body.customerName,
+        customer_name: env.STRIPE_MODE === "test" ? `TEST ${body.customerName}`.slice(0, 120) : body.customerName,
         customer_email: body.customerEmail,
         idempotency_key: booking.id,
       })) as { booking_id?: unknown } | null;
@@ -1005,8 +1013,9 @@ async function handleApnsBroadcast(request: Request, env: Env): Promise<Response
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, rawEnv: Env): Promise<Response> {
     const url = new URL(request.url);
+    const env = stripeEnvFor(url, rawEnv);
 
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -1111,6 +1120,20 @@ export default {
     return json({ ok: true });
   },
 } satisfies ExportedHandler<Env>;
+
+// The backend's test copy is served only on *.rork.live; every other address
+// (the live -backend ones) keeps the live keys exactly as before. The test copy
+// never falls back to live keys: without test keys it has no Stripe key at all.
+function stripeEnvFor(url: URL, env: Env): Env {
+  if (!url.hostname.endsWith(".rork.live")) return { ...env, STRIPE_MODE: "live" };
+  const testKey = env.STRIPE_TEST_SECRET_KEY ?? "";
+  return {
+    ...env,
+    STRIPE_MODE: "test",
+    STRIPE_SECRET_KEY: testKey.startsWith("sk_test_") || testKey.startsWith("rk_test_") ? testKey : "",
+    STRIPE_WEBHOOK_SECRET: env.STRIPE_TEST_WEBHOOK_SECRET ?? "",
+  };
+}
 
 async function confirmPaidBookingFromCheckoutSession(env: Env, bookingId: string, sessionId: string): Promise<TillOutcome> {
   const session = (await stripeGet(env, `/checkout/sessions/${encodeURIComponent(sessionId)}`)) as {
