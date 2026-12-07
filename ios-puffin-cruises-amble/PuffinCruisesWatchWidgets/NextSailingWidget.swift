@@ -10,67 +10,82 @@ nonisolated struct WidgetSailing: Identifiable, Hashable {
     var id: String { "\(time)-\(cruiseName)" }
 }
 
-/// Standalone schedule fetch for the widget extension — talks to Supabase
-/// REST directly with the public URL and publishable anon key.
+/// Standalone schedule fetch for the widget extension — talks to the same
+/// backend endpoint the iPhone app uses (`/till/sailings`), so the widget
+/// shows exactly what the till sells. The old crew `schedule` config is no
+/// longer read.
 nonisolated enum WidgetScheduleFetch {
-    private static let supabaseURL = "https://hizgugsvbkzjrjsaaxkd.supabase.co"
-    private static let anonKey = "sb_publishable_g6zekmj_iMcihX5nycHKJQ_x8lCRnhW"
+    static let iso8601: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    #if DEBUG
+    private static let baseURL = "https://in0r796f9fdds07w9xb7v-functions.rork.live"
+    #else
+    private static let baseURL = "https://puffin-cruise-app-wky9lh2-backend.rork.app"
+    #endif
 
     static func nextSailing(after date: Date = .now) async -> WidgetSailing? {
-        guard var components = URLComponents(string: "\(supabaseURL)/rest/v1/app_config") else {
+        guard let url = URL(string: "\(baseURL)/till/sailings") else {
             return nil
         }
-        components.queryItems = [
-            URLQueryItem(name: "select", value: "value"),
-            URLQueryItem(name: "key", value: "eq.schedule")
-        ]
-        guard let url = components.url else { return nil }
 
         var request = URLRequest(url: url)
-        request.setValue(anonKey, forHTTPHeaderField: "apikey")
-        request.setValue("Bearer \(anonKey)", forHTTPHeaderField: "Authorization")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
 
-        struct ConfigRow: Decodable { let value: Payload }
-        struct Payload: Decodable {
-            let cruises: [Cruise]
-            let days: [Day]
+        struct Response: Decodable { let sailings: [Sailing]? }
+        struct Sailing: Decodable {
+            let cruiseName: String
+            let departureAt: String
+
+            enum CodingKeys: String, CodingKey {
+                case cruiseName = "cruise_name"
+                case departureAt = "departure_at"
+            }
+
+            var departureDate: Date? {
+                WidgetScheduleFetch.iso8601.date(from: departureAt)
+            }
         }
-        struct Cruise: Decodable { let id: String; let name: String; let emoji: String? }
-        struct Day: Decodable { let date: String; let times: [Slot] }
-        struct Slot: Decodable { let time: String; let cruiseId: String }
 
         do {
             let (data, _) = try await URLSession.shared.data(for: request)
-            let rows = try JSONDecoder().decode([ConfigRow].self, from: data)
-            guard let config = rows.first?.value else { return nil }
+            let response = try JSONDecoder().decode(Response.self, from: data)
 
-            let cruises = Dictionary(uniqueKeysWithValues: config.cruises.map { ($0.id, $0) })
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(identifier: "Europe/London")
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            formatter.dateFormat = "HH:mm"
 
-            let candidates = config.days.flatMap { day in
-                day.times.compactMap { slot -> WidgetSailing? in
-                    guard let cruise = cruises[slot.cruiseId],
-                          let sailDate = formatter.date(from: "\(day.date) \(slot.time)") else {
-                        return nil
-                    }
-                    return WidgetSailing(
-                        time: slot.time,
-                        cruiseName: cruise.name,
-                        cruiseEmoji: cruise.emoji ?? "⛵️",
-                        date: sailDate
-                    )
-                }
+            let candidates = (response.sailings ?? []).compactMap { sailing -> WidgetSailing? in
+                guard let sailDate = sailing.departureDate else { return nil }
+                return WidgetSailing(
+                    time: formatter.string(from: sailDate),
+                    cruiseName: sailing.cruiseName,
+                    cruiseEmoji: emoji(for: sailing.cruiseName),
+                    date: sailDate
+                )
             }
             return candidates
                 .filter { $0.date > date }
                 .min { $0.date < $1.date }
         } catch {
-            print("[widget-schedule] fetch failed: \(error.localizedDescription)")
+            print("[widget-schedule] till fetch failed: \(error.localizedDescription)")
             return nil
         }
+    }
+
+    /// Matches a till cruise name to an emoji, like the iPhone app's cruise
+    /// matching. Unmatched names get the boat.
+    private static func emoji(for cruiseName: String) -> String {
+        let name = cruiseName.lowercased()
+        if name.contains("seal") { return "🦭" }
+        if name.contains("puffin") { return "🐧" }
+        return "⛵️"
     }
 }
 
