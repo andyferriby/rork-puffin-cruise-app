@@ -96,7 +96,12 @@ class StripeApiError extends Error {
   }
 }
 
-async function stripeFetch(env: Env, path: string, body: Record<string, string | number>): Promise<unknown> {
+async function stripeFetch(
+  env: Env,
+  path: string,
+  body: Record<string, string | number>,
+  idempotencyKey?: string,
+): Promise<unknown> {
   if (!env.STRIPE_SECRET_KEY) {
     throw new StripeApiError(0, { message: "STRIPE_SECRET_KEY not set" });
   }
@@ -105,6 +110,7 @@ async function stripeFetch(env: Env, path: string, body: Record<string, string |
     headers: {
       Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
       "Content-Type": "application/x-www-form-urlencoded",
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
     },
     body: stripeForm(body),
   });
@@ -562,11 +568,16 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
   }
   const booking = ((await bookingInsert.json()) as { id: string }[])[0];
 
+  // The till returns its OWN booking id for the hold; that id (not the app's
+  // booking id) is what confirm_app_booking needs.
+  let tillBookingId: string | null = null;
   if (isTillBooking) {
     // Reserve seats in the till (20-minute hold). On failure, cancel the local
     // row and ask the app to let the user pick another sailing.
+    // Taken before the call, so our recorded hold end is never later than the till's.
+    const holdStartedAt = Date.now();
     try {
-      await quaypos(env, "reserve_app_booking", {
+      const reserved = (await quaypos(env, "reserve_app_booking", {
         sailing_id: body.sailingId,
         adults,
         children,
@@ -574,6 +585,18 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
         customer_name: body.customerName,
         customer_email: body.customerEmail,
         idempotency_key: booking.id,
+      })) as { booking_id?: unknown } | null;
+      const returnedId = reserved?.booking_id;
+      if (typeof returnedId !== "string" || !UUID_RE.test(returnedId)) {
+        throw new Error("reserve_app_booking: missing till booking_id");
+      }
+      tillBookingId = returnedId;
+      await supa(env, `/bookings?id=eq.${booking.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          till_booking_id: tillBookingId,
+          till_hold_expires_at: new Date(holdStartedAt + TILL_HOLD_MINUTES * 60_000).toISOString(),
+        }),
       });
     } catch (err) {
       // err.message is "<action>: <bridge message>" from quaypos(); log it whole
@@ -611,10 +634,20 @@ async function handleCheckout(request: Request, env: Env): Promise<Response> {
       underThrees > 0 ? `${underThrees} under-3${underThrees === 1 ? "" : "s"} (free)` : null,
     ].filter(Boolean).join(", "),
   };
-  if (isTillBooking) {
-    // Both metadata values point at the same shared booking id; the till-side
-    // booking is keyed on it as the idempotency key.
-    params["metadata[quaypos_booking_id]"] = booking.id;
+  if (isTillBooking && tillBookingId) {
+    // metadata[booking_id] = the app's booking id; till_booking_id = the till's.
+    // Stripe metadata is set only here, server-side, so confirm uses a value
+    // nobody else can change.
+    params["metadata[till_booking_id]"] = tillBookingId;
+    params["metadata[quaypos_booking_id]"] = tillBookingId;
+    params["payment_intent_data[metadata][booking_id]"] = booking.id;
+    params["payment_intent_data[metadata][till_booking_id]"] = tillBookingId;
+    // Authorise only. The money is captured after the till confirms the seats
+    // are still held; if the hold has lapsed the authorisation is cancelled,
+    // so a customer is never charged for seats that were released.
+    params["payment_intent_data[capture_method]"] = "manual";
+    // Shortest lifetime Stripe allows (30 min, plus a little clock margin).
+    params.expires_at = Math.floor(Date.now() / 1000) + STRIPE_MIN_SESSION_SECONDS + 60;
   }
 
   const session = (await stripeFetch(env, "/checkout/sessions", params)) as { id: string; url: string };
@@ -637,6 +670,34 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   if (!ok) return new Response("invalid signature", { status: 400 });
 
   const event = JSON.parse(payload) as { type: string; data: { object: Record<string, unknown> } };
+
+  // Till-backed app bookings: confirm the till first, then capture (or release).
+  if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired") {
+    const session = event.data.object as { id: string; metadata?: Record<string, string> };
+    if (isTillSession(session.metadata)) {
+      if (event.type === "checkout.session.expired") {
+        const bookingId = session.metadata?.booking_id;
+        if (bookingId && UUID_RE.test(bookingId)) {
+          await supa(env, `/bookings?id=eq.${bookingId}&status=eq.pending`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: "expired" }),
+          });
+        }
+        return new Response(null, { status: 200 });
+      }
+      try {
+        const outcome = await finalizeTillCheckout(env, session.id);
+        console.log("[till] webhook outcome", session.metadata?.booking_id, outcome);
+        // "retry" = the till could not be reached or answered unexpectedly:
+        // a 500 makes Stripe deliver the event again later.
+        return new Response(null, { status: outcome === "retry" ? 500 : 200 });
+      } catch (err) {
+        console.error("[till] webhook finalize error", session.metadata?.booking_id, err);
+        return new Response("retry", { status: 500 });
+      }
+    }
+  }
+
   if (event.type === "checkout.session.completed") {
     const session = event.data.object as { id: string; metadata?: { booking_id?: string }; payment_intent?: string };
     const bookingId = session.metadata?.booking_id;
@@ -649,20 +710,6 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
         }),
       });
       console.log("booking marked paid", bookingId);
-
-      // Confirm the till-side booking too (idempotent). If this fails here the
-      // success page retries the same confirm via /booking/success.
-      if (quayposConfigured(env)) {
-        try {
-          await quaypos(env, "confirm_app_booking", {
-            booking_id: bookingId,
-            payment_reference: session.payment_intent ?? "",
-          });
-          console.log("[till] booking confirmed", bookingId);
-        } catch (err) {
-          console.error("[till] confirm failed, success page will retry", bookingId, err);
-        }
-      }
 
       // Send confirmation email
       const bookingRes = await supa(env, `/bookings?id=eq.${encodeURIComponent(bookingId)}&select=id,customer_email,customer_name,cruise_name,cruise_date,cruise_time,adults,children`, { method: "GET" });
@@ -1039,14 +1086,19 @@ export default {
     if (url.pathname === "/booking/success") {
       const bookingId = url.searchParams.get("booking") ?? "";
       const sessionId = url.searchParams.get("session_id") ?? "";
+      let outcome: TillOutcome = "retry";
       if (bookingId && sessionId) {
         try {
-          await confirmPaidBookingFromCheckoutSession(env, bookingId, sessionId);
+          outcome = await confirmPaidBookingFromCheckoutSession(env, bookingId, sessionId);
         } catch (err) {
           console.error("success confirmation error", err);
         }
       }
-      return new Response(successHtml(bookingId), {
+      const html =
+        outcome === "confirmed" ? successHtml(bookingId)
+        : outcome === "released" || outcome === "refunded" ? holdExpiredHtml(outcome)
+        : processingHtml(bookingId);
+      return new Response(html, {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
     }
@@ -1060,19 +1112,31 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function confirmPaidBookingFromCheckoutSession(env: Env, bookingId: string, sessionId: string): Promise<void> {
+async function confirmPaidBookingFromCheckoutSession(env: Env, bookingId: string, sessionId: string): Promise<TillOutcome> {
   const session = (await stripeGet(env, `/checkout/sessions/${encodeURIComponent(sessionId)}`)) as {
     id: string;
     payment_status?: string;
-    metadata?: { booking_id?: string };
+    metadata?: Record<string, string>;
     payment_intent?: string | null;
   };
 
-  if (session.payment_status !== "paid" || session.metadata?.booking_id !== bookingId) {
-    console.warn("success confirmation ignored", { bookingId, sessionId: session.id, paymentStatus: session.payment_status });
-    return;
+  if (session.metadata?.booking_id !== bookingId) {
+    console.warn("success confirmation ignored", { bookingId, sessionId: session.id });
+    return "ignored";
   }
 
+  // Till-backed app bookings: same path as the webhook (idempotent).
+  if (isTillSession(session.metadata)) {
+    const outcome = await finalizeTillCheckout(env, session.id, bookingId);
+    console.log("[till] success-page outcome", bookingId, outcome);
+    return outcome;
+  }
+
+  // Legacy (non-till) bookings: unchanged behaviour.
+  if (session.payment_status !== "paid") {
+    console.warn("success confirmation ignored", { bookingId, sessionId: session.id, paymentStatus: session.payment_status });
+    return "unpaid";
+  }
   await supa(env, `/bookings?id=eq.${encodeURIComponent(bookingId)}`, {
     method: "PATCH",
     body: JSON.stringify({
@@ -1080,18 +1144,104 @@ async function confirmPaidBookingFromCheckoutSession(env: Env, bookingId: string
       stripe_payment_intent: session.payment_intent ?? null,
     }),
   });
+  return "confirmed";
+}
 
-  // Retry the till-side confirm in case the webhook missed it.
-  if (quayposConfigured(env)) {
-    try {
-      await quaypos(env, "confirm_app_booking", {
-        booking_id: bookingId,
-        payment_reference: session.payment_intent ?? "",
-      });
-    } catch (err) {
-      console.error("[till] success-page confirm failed", bookingId, err);
-    }
+// ── Till booking payment finalisation ──────────────────────────
+// Till sessions authorise only (manual capture). Order of operations:
+//   1. the till confirms the seats are still held (by the TILL's booking id)
+//   2. only then is the payment captured
+// If the till says the hold has lapsed, the authorisation is cancelled (or, for a
+// payment that was somehow captured already, fully refunded). Every Stripe write
+// uses an idempotency key, so the webhook and success page can both run this.
+
+type TillOutcome = "confirmed" | "released" | "refunded" | "unpaid" | "ignored" | "retry";
+
+const TILL_HOLD_MINUTES = 20;
+const STRIPE_MIN_SESSION_SECONDS = 30 * 60;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isTillSession(metadata: Record<string, string> | undefined): boolean {
+  return Boolean(metadata?.till_booking_id || metadata?.quaypos_booking_id);
+}
+
+async function finalizeTillCheckout(env: Env, sessionId: string, expectedBookingId?: string): Promise<TillOutcome> {
+  const session = (await stripeGet(
+    env,
+    `/checkout/sessions/${encodeURIComponent(sessionId)}?expand%5B%5D=payment_intent`,
+  )) as {
+    id: string;
+    metadata?: Record<string, string>;
+    payment_intent?: { id: string; status: string } | string | null;
+  };
+
+  const bookingId = session.metadata?.booking_id;
+  const tillBookingId = session.metadata?.till_booking_id;
+  if (!bookingId || !UUID_RE.test(bookingId)) return "ignored";
+  if (expectedBookingId && bookingId !== expectedBookingId) return "ignored";
+
+  const pi = session.payment_intent;
+  if (!pi || typeof pi === "string") return "unpaid";
+  if (pi.status === "canceled") return "released";
+  if (pi.status !== "requires_capture" && pi.status !== "succeeded") return "unpaid";
+
+  if (!tillBookingId || !UUID_RE.test(tillBookingId)) {
+    // Sessions created before this fix carry no till id. Never guess: flag it.
+    console.error("[till] MANUAL CHECK: authorised session without till_booking_id", bookingId, session.id);
+    return "retry";
   }
+
+  try {
+    await quaypos(env, "confirm_app_booking", {
+      booking_id: tillBookingId,
+      payment_reference: pi.id,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (detail !== "confirm_app_booking: Reservation expired or not payable") {
+      console.error("[till] confirm failed (will retry)", bookingId, tillBookingId, detail);
+      return "retry";
+    }
+    // The till released the seats before payment finished: never keep the money.
+    let outcome: TillOutcome;
+    if (pi.status === "requires_capture") {
+      await stripeFetch(env, `/payment_intents/${pi.id}/cancel`, { cancellation_reason: "abandoned" }, `till-release-${bookingId}`);
+      outcome = "released";
+    } else {
+      await stripeFetch(
+        env,
+        "/refunds",
+        { payment_intent: pi.id, "metadata[booking_id]": bookingId, "metadata[reason]": "till_hold_expired" },
+        `till-refund-${bookingId}`,
+      );
+      outcome = "refunded";
+    }
+    await supa(env, `/bookings?id=eq.${bookingId}&status=eq.pending`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: outcome === "released" ? "expired" : "refunded", stripe_payment_intent: pi.id }),
+    });
+    console.warn("[till] hold expired before payment completed", bookingId, tillBookingId, outcome);
+    return outcome;
+  }
+
+  // Seats are confirmed in the till: now take the money.
+  if (pi.status === "requires_capture") {
+    await stripeFetch(env, `/payment_intents/${pi.id}/capture`, {}, `till-capture-${bookingId}`);
+  }
+
+  // Only the first caller to flip pending -> paid sends the email.
+  const patch = await supa(env, `/bookings?id=eq.${bookingId}&status=eq.pending`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: "paid", stripe_payment_intent: pi.id }),
+  });
+  const updated = patch.ok
+    ? ((await patch.json()) as { id: string; customer_email: string; customer_name: string; cruise_name: string; cruise_date: string; cruise_time: string; adults: number; children: number }[])
+    : [];
+  if (updated[0]) {
+    console.log("[till] booking confirmed and captured", bookingId, tillBookingId);
+    await sendBookingConfirmationEmail(env, updated[0]);
+  }
+  return "confirmed";
 }
 
 function shell(title: string, inner: string): string {
@@ -1099,6 +1249,15 @@ function shell(title: string, inner: string): string {
 }
 function successHtml(id: string): string {
   return shell("Booking Confirmed", `<div class="emoji">🐧</div><h1>You're booked!</h1><p>Reference: <strong>${id.slice(0, 8)}</strong></p><p>We've sent a confirmation to your email. See you at Amble Harbour!</p>`);
+}
+function holdExpiredHtml(outcome: "released" | "refunded"): string {
+  const money = outcome === "released"
+    ? "No money has been taken. Any temporary hold on your card will drop off automatically."
+    : "Your payment has been refunded in full.";
+  return shell("Seats no longer held", `<div class="emoji">⏱️</div><h1>Your seats were released</h1><p>Payment wasn't completed in time to keep the seats, so this booking hasn't gone through.</p><p>${money}</p><p>Please book again from the app.</p>`);
+}
+function processingHtml(id: string): string {
+  return shell("Confirming your booking", `<div class="emoji">⛵️</div><h1>Confirming your booking…</h1><p>Reference: <strong>${id.slice(0, 8)}</strong></p><p>We'll email you as soon as your seats are confirmed. Your card is only charged once they are.</p>`);
 }
 function cancelHtml(): string {
   return shell("Booking Cancelled", `<div class="emoji">⛵️</div><h1>Booking cancelled</h1><p>No payment was taken. You can try again from the app anytime.</p>`);

@@ -1,0 +1,36 @@
+{
+  "id": "we_1UjopKLkv6qcHODyU51w7BTr",
+  "url": "https://puffincruisesamble.co.uk/staging/?wc-api=wc_stripe",
+  "livemode": true,
+  "status": "enabled",
+  "api_version": "2026-03-25.dahlia",
+  "metadata": {
+    "created_by": "woocommerce_gateway_stripe"
+  },
+  "enabled_events": [
+    "account.updated",
+    "source.chargeable",
+    "source.canceled",
+    "charge.succeeded",
+    "charge.failed",
+    "charge.captured",
+    "charge.dispute.created",
+    "charge.dispute.closed",
+    "charge.refunded",
+    "charge.refund.updated",
+    "review.opened",
+    "review.closed",
+    "payment_intent.processing",
+    "payment_intent.succeeded",
+    "payment_intent.payment_failed",
+    "payment_intent.amount_capturable_updated",
+    "payment_intent.requires_action",
+    "setup_intent.succeeded",
+    "setup_intent.setup_failed",
+    "checkout.session.completed",
+    "checkout.session.expired",
+    "checkout.session.async_payment_succeeded",
+    "checkout.session.async_payment_failed"
+  ],
+  "created": "2026-12-06T23:26:42Z"
+}
