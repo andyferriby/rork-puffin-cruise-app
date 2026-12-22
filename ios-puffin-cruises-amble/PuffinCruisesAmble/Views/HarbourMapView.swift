@@ -18,6 +18,7 @@ struct HarbourMapView: View {
     @State private var filter = "All"
     @State private var selected: Place?
     @State private var boat: BoatLocation?
+    @State private var now = Date()
     @State private var position = MapCameraPosition.region(
         MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: 55.335, longitude: -1.561),
@@ -45,7 +46,7 @@ struct HarbourMapView: View {
     }
 
     private var isBoatHidden: Bool { boat?.isHidden == true }
-    private var isBoatLive: Bool { boat?.isTracking == true && !isBoatHidden }
+    private var isBoatLive: Bool { boat?.isLive(at: now) == true && !isBoatHidden }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -73,7 +74,7 @@ struct HarbourMapView: View {
                     }
                 }
 
-                if let boat, boat.isTracking, !isBoatHidden {
+                if let boat, isBoatLive {
                     Annotation("Puffin Cruiser", coordinate: .init(latitude: boat.latitude, longitude: boat.longitude)) {
                         ZStack {
                             Circle().fill(Theme.coral.opacity(0.25)).frame(width: 46, height: 46)
@@ -145,11 +146,13 @@ struct HarbourMapView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             boat = await SupabaseService.fetchBoatLocation()
+            now = Date()
         }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
                 boat = await SupabaseService.fetchBoatLocation()
+                now = Date()
             }
         }
     }

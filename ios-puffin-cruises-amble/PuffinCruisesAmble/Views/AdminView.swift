@@ -32,6 +32,7 @@ struct AdminView: View {
     @State private var placeCount = 0
     @State private var boat: BoatLocation?
     @State private var isTogglingHide = false
+    private let tracker = BoatTracker.shared
     @State private var flags = FeatureFlags.default
     @State private var isSavingBooking = false
     @State private var isSavingMembership = false
@@ -529,25 +530,11 @@ struct AdminView: View {
     private var trackerSection: some View {
         section("Crew Boat Tracker") {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Image(systemName: boat?.isTracking == true ? "dot.radiowaves.left.and.right" : "ship.wheel")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(boat?.isTracking == true ? .white : Theme.sea)
-                        .frame(width: 42, height: 42)
-                        .background(boat?.isTracking == true ? Theme.coral : Theme.foam)
-                        .clipShape(.rect(cornerRadius: 13))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(boat?.isTracking == true ? "Live tracking is on" : "Boat tracking is off")
-                            .font(.system(size: 16, weight: .black))
-                            .foregroundStyle(Theme.text)
-                        Text(trackerLastUpdate)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textMuted)
-                    }
-                    Spacer()
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    trackerControls(at: context.date)
                 }
 
-                Text("Tracking pings come from the crew phone on board. Use the switch below for private charters — it takes effect straight away, no restart needed.")
+                Text("Start on the crew phone on board. Tracking carries on with the screen locked until you tap Stop. Don't swipe the app closed.")
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.textMuted)
                     .lineSpacing(3)
@@ -589,6 +576,94 @@ struct AdminView: View {
             .padding(16)
             .puffinCard(fill: .white)
         }
+        .task {
+            while !Task.isCancelled {
+                boat = await SupabaseService.fetchBoatLocation()
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+    }
+
+    private func trackerControls(at now: Date) -> some View {
+        let status = trackerStatus(at: now)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: status.isLive ? "dot.radiowaves.left.and.right" : "ship.wheel")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(status.isLive ? .white : Theme.sea)
+                    .frame(width: 42, height: 42)
+                    .background(status.isLive ? Theme.coral : Theme.foam)
+                    .clipShape(.rect(cornerRadius: 13))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(status.title)
+                        .font(.system(size: 16, weight: .black))
+                        .foregroundStyle(Theme.text)
+                    Text(trackerLastUpdate)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let problem = tracker.problem {
+                Text(problem)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.coral)
+            }
+
+            Button {
+                Task { await toggleTracking() }
+            } label: {
+                Label(tracker.isTracking ? "Stop Tracking" : "Start Tracking",
+                      systemImage: tracker.isTracking ? "stop.fill" : "location.fill")
+                    .font(.system(size: 15, weight: .black))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(tracker.isTracking ? Theme.coral : Theme.sea)
+                    .clipShape(.rect(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+
+            // The server still says "tracking" but this phone isn't: a lost signal,
+            // a closed app or another device.
+            if !tracker.isTracking, boat?.isTracking == true {
+                Button("Mark as stopped") { Task { await stopTracking() } }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.sea)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+            }
+        }
+    }
+
+    private func trackerStatus(at now: Date) -> (title: String, isLive: Bool) {
+        if tracker.isTracking {
+            guard let last = tracker.lastPublishedAt else { return ("Starting: waiting for GPS", false) }
+            return now.timeIntervalSince(last) <= BoatLocation.staleAfter
+                ? ("Live tracking is on", true)
+                : ("Not live: updates delayed", false)
+        }
+        if boat?.isTracking == true {
+            return boat?.isLive(at: now) == true
+                ? ("Live from another device", true)
+                : ("Not live: position is out of date", false)
+        }
+        return ("Boat tracking is off", false)
+    }
+
+    private func toggleTracking() async {
+        if tracker.isTracking {
+            await stopTracking()
+        } else {
+            tracker.start()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
+
+    private func stopTracking() async {
+        await tracker.stop()
+        boat = await SupabaseService.fetchBoatLocation()
+        UINotificationFeedbackGenerator().notificationOccurred(tracker.problem == nil ? .success : .error)
     }
 
     private var launchSection: some View {
@@ -684,13 +759,9 @@ struct AdminView: View {
     }
 
     private var trackerLastUpdate: String {
-        guard let updatedAt = boat?.updatedAt,
-              let date = ISO8601DateFormatter().date(from: updatedAt) else {
-            return "Start when the crew phone is on board."
-        }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return "Last update \(formatter.string(from: date))"
+        let dates = [tracker.lastPublishedAt, boat?.updatedDate].compactMap { $0 }
+        guard let date = dates.max() else { return "No GPS update yet" }
+        return "Last GPS update: \(date.formatted(date: .abbreviated, time: .standard))"
     }
 
     private var placesAdminSection: some View {
@@ -797,7 +868,7 @@ struct AdminView: View {
         isTogglingHide = true
         defer { isTogglingHide = false }
         do {
-            try await SupabaseService.setBoatHidden(hidden)
+            try await tracker.setHidden(hidden)
             boat = await SupabaseService.fetchBoatLocation()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {

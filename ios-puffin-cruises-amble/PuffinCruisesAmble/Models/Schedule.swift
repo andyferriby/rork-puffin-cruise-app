@@ -94,6 +94,25 @@ nonisolated struct BoatLocation: Codable, Hashable {
     var isTracking: Bool
     /// When true, crew has hidden the live position from customer apps (private charter).
     var isHidden: Bool?
+
+    /// A position older than this is never shown as live. The tracker publishes
+    /// about every 20 s, so this allows a few missed updates.
+    static let staleAfter: TimeInterval = 90
+
+    /// Time of the GPS fix. Accepts timestamps with or without fractional seconds.
+    var updatedDate: Date? {
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: updatedAt) { return date }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: updatedAt)
+    }
+
+    /// Tracking is on and the fix is recent. Visibility (`isHidden`) is checked separately.
+    func isLive(at now: Date = Date()) -> Bool {
+        guard isTracking, let updatedDate else { return false }
+        let age = now.timeIntervalSince(updatedDate)
+        return age <= Self.staleAfter && age >= -120
+    }
 }
 
 nonisolated struct CameraVideo: Codable, Identifiable, Hashable {

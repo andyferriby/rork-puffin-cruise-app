@@ -9,6 +9,13 @@ nonisolated struct WatchBoatLocation: Decodable, Hashable {
     let updatedAt: String
     let isTracking: Bool
     let isHidden: Bool?
+
+    /// Matches the iPhone: tracking on and a GPS fix no older than 90 seconds.
+    var isLive: Bool {
+        guard isTracking, let updated = WatchBoatService.parseUpdated(updatedAt) else { return false }
+        let age = Date().timeIntervalSince(updated)
+        return age <= 90 && age >= -120
+    }
 }
 
 /// Reads the crew-updated boat position from the same Supabase app_config
@@ -58,21 +65,25 @@ final class BoatModel {
 
     func runPolling() async {
         while !Task.isCancelled {
-            location = await WatchBoatService.fetch()
+            let fetched = await WatchBoatService.fetch()
+            // Stale positions are dropped; "hidden" is kept so it can be explained.
+            location = fetched.flatMap { $0.isHidden == true || $0.isLive ? $0 : nil }
             hasLoaded = true
             try? await Task.sleep(for: .seconds(15))
         }
     }
 
     var coordinate: CLLocationCoordinate2D? {
-        guard let location else { return nil }
+        guard let location = visibleLocation else { return nil }
         return CLLocationCoordinate2D(latitude: location.latitude, longitude: location.longitude)
     }
 
-    var speedKnots: Double? { location?.speed.map { $0 * 1.94384 } }
+    private var visibleLocation: WatchBoatLocation? { location?.isHidden == true ? nil : location }
+
+    var speedKnots: Double? { visibleLocation?.speed.map { $0 * 1.94384 } }
 
     var distanceFromPierKm: Double? {
-        guard let location else { return nil }
+        guard let location = visibleLocation else { return nil }
         let pierLat = 55.3338, pierLon = -1.5803
         let dLat = (location.latitude - pierLat) * .pi / 180
         let dLon = (location.longitude - pierLon) * .pi / 180
