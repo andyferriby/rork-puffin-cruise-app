@@ -75,7 +75,7 @@ struct HarbourMapView: View {
                 }
 
                 if let boat, isBoatLive {
-                    Annotation("Puffin Cruiser", coordinate: .init(latitude: boat.latitude, longitude: boat.longitude)) {
+                    Annotation("G. Fisher III", coordinate: .init(latitude: boat.latitude, longitude: boat.longitude)) {
                         ZStack {
                             Circle().fill(Theme.coral.opacity(0.25)).frame(width: 46, height: 46)
                             Image(systemName: "ferry.fill")

@@ -143,7 +143,7 @@ struct BoatPage: View {
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Map(position: $camera) {
-                    Marker("Puffin Cruises", coordinate: coordinate)
+                    Marker("G. Fisher III", coordinate: coordinate)
                         .tint(WatchTheme.gold)
                 }
                 .frame(height: 140)
@@ -236,7 +236,7 @@ struct FullBoatMapPage: View {
                 Marker("Boarding Pier", coordinate: pierCoordinate)
                     .tint(WatchTheme.mint)
                 if let coordinate = model.coordinate {
-                    Marker("Puffin Cruises", coordinate: coordinate)
+                    Marker("G. Fisher III", coordinate: coordinate)
                         .tint(WatchTheme.gold)
                 }
             }
